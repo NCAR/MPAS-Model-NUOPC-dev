@@ -6,7 +6,12 @@ include Makefile.in.$(ESM)
 
 else
 
-all: mpas
+BUILD_ALL = mpas
+ifeq "$(NUOPC)" "true"
+BUILD_ALL += nuopc_lib
+endif
+
+all: $(BUILD_ALL)
 
 mpas: $(AUTOCLEAN_DEPS) externals frame ops dycore drver
 	$(LINKER) $(LDFLAGS) -o $(EXE_NAME) driver/*.o -L. -ldycore -lops -lframework $(LIBS)
@@ -34,6 +39,15 @@ dycore: $(AUTOCLEAN_DEPS) build_tools externals frame ops
 	( cd core_$(CORE); $(MAKE) CPPFLAGS="$(CPPFLAGS)" CPPINCLUDES="$(CPPINCLUDES)" NL_GEN="$(PWD)/tools/input_gen/namelist_gen" ST_GEN="$(PWD)/tools/input_gen/streams_gen" core_input_gen )
 	( cd core_$(CORE); $(MAKE) CPPFLAGS="$(CPPFLAGS)" CPPINCLUDES="$(CPPINCLUDES)" all ) 
 	ln -sf core_$(CORE)/libdycore.a libdycore.a
+
+nuopc_lib: $(AUTOCLEAN_DEPS) externals frame ops dycore drver
+	( cd core_$(CORE); $(MAKE) \
+		CPPFLAGS="$(CPPFLAGS)" \
+		FFLAGS="$(FFLAGS)" \
+		FCINCLUDES="$(FCINCLUDES)" \
+		MPAS_NUOPC_LIBDIR="$(MPAS_NUOPC_LIBDIR)" \
+		MPAS_NUOPC_MODDIR="$(MPAS_NUOPC_MODDIR)" \
+		nuopc )
 
 
 clean: clean_shared clean_core

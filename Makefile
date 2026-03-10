@@ -684,6 +684,21 @@ intel:   # BUILDTARGET Intel oneAPI Fortran, C, and C++ compiler suite
 CPPINCLUDES =
 FCINCLUDES =
 LIBS =
+override MPAS_DIR := $(abspath .)
+
+NUOPC  ?= false
+MPAS_NUOPC_PREFIX ?= $(CURDIR)
+MPAS_NUOPC_LIBDIR ?= $(MPAS_NUOPC_PREFIX)/lib
+MPAS_NUOPC_MODDIR ?= $(MPAS_NUOPC_PREFIX)/mod
+ifneq ($(filter on ON 1 TRUE,$(NUOPC)),)
+  override NUOPC := true
+endif
+ifeq ($(NUOPC), true)
+  MPAS_ESMF = external
+  NUOPC_MESSAGE="MPAS was built with NUOPC cap libraries."
+else
+  NUOPC_MESSAGE="MPAS was built without NUOPC cap libraries."
+endif
 
 export MPAS_ESMF ?= embedded
 ifeq "$(MPAS_ESMF)" "external"
@@ -811,6 +826,7 @@ ifneq "$(LAPACK)" ""
 endif
 
 RM = rm -f
+RMDIR = rmdir
 CPP = cpp -P -traditional
 RANLIB = ranlib
 
@@ -823,6 +839,15 @@ include src/core_$(CORE)/build_options.mk
 else # ELSE Use Default Options
 EXE_NAME=$(CORE)_model
 NAMELIST_SUFFIX=$(CORE)
+endif
+
+ifeq ($(NUOPC), true)
+ifneq ($(SUPPORTS_NUOPC_CAP),true)
+$(info ************ ERROR ************)
+$(info NUOPC build does not exist for the $(CORE) core.)
+$(info ************ ERROR ************)
+$(error Quitting.)
+endif
 endif
 
 override CPPFLAGS += -DMPAS_NAMELIST_SUFFIX=$(NAMELIST_SUFFIX)
@@ -1542,6 +1567,10 @@ SCOTCH_MESSAGE = "MPAS was NOT linked with the Scotch graph partitioning library
 endif
 
 mpas_main: $(MAIN_DEPS)
+ifeq "$(NUOPC)" "true"
+	if [ ! -d $(MPAS_NUOPC_LIBDIR) ]; then mkdir -p $(MPAS_NUOPC_LIBDIR); fi
+	if [ ! -d $(MPAS_NUOPC_MODDIR) ]; then mkdir -p $(MPAS_NUOPC_MODDIR); fi
+endif
 	cd src; $(MAKE) FC="$(FC)" \
                  CC="$(CC)" \
                  CXX="$(CXX)" \
@@ -1563,7 +1592,11 @@ mpas_main: $(MAIN_DEPS)
                  AUTOCLEAN_DEPS="$(AUTOCLEAN_DEPS)" \
                  GEN_F90="$(GEN_F90)" \
                  NAMELIST_SUFFIX="$(NAMELIST_SUFFIX)" \
-                 EXE_NAME="$(EXE_NAME)"
+                 EXE_NAME="$(EXE_NAME)" \
+                 MPAS_NUOPC_PREFIX="$(MPAS_NUOPC_PREFIX)" \
+                 MPAS_NUOPC_LIBDIR="$(MPAS_NUOPC_LIBDIR)" \
+                 MPAS_NUOPC_MODDIR="$(MPAS_NUOPC_MODDIR)" \
+                 NUOPC="$(NUOPC)"
 
 	if [ -e src/$(EXE_NAME) ]; then mv src/$(EXE_NAME) .; fi
 	( cd src/core_$(CORE); $(MAKE) ROOT_DIR="$(PWD)" post_build )
@@ -1587,14 +1620,41 @@ endif
 	@echo $(TIMER_MESSAGE)
 	@echo $(IO_MESSAGE)
 	@echo $(ESMF_MESSAGE)
+	@echo $(NUOPC_MESSAGE)
 	@echo "*******************************************************************************"
 clean:
-	cd src; $(MAKE) clean RM="$(RM)" CORE="$(CORE)" AUTOCLEAN="$(AUTOCLEAN)"
+	cd src; $(MAKE) clean RM="$(RM)" CORE="$(CORE)" AUTOCLEAN="$(AUTOCLEAN)" \
+				MPAS_NUOPC_PREFIX="$(MPAS_NUOPC_PREFIX)" \
+				MPAS_NUOPC_LIBDIR="$(MPAS_NUOPC_LIBDIR)" \
+				MPAS_NUOPC_MODDIR="$(MPAS_NUOPC_MODDIR)" \
+				NUOPC="$(NUOPC)"
 	$(RM) $(EXE_NAME)
 	$(RM) namelist.$(NAMELIST_SUFFIX).defaults
 	$(RM) streams.$(NAMELIST_SUFFIX).defaults
 	if [ -f .build_opts.framework ]; then $(RM) .build_opts.framework; fi
 	if [ -f .build_opts.$(CORE) ]; then $(RM) .build_opts.$(CORE); fi
+ifeq "$(NUOPC)" "true"
+	$(MAKE) clean_nuopc
+endif
+clean_nuopc:
+	@# uninstall the NUOPC library and module directories
+ifneq ($(filter $(MPAS_DIR)/%,$(abspath $(MPAS_NUOPC_LIBDIR))),)
+	if [ -d "$(MPAS_NUOPC_LIBDIR)" ]; then $(RMDIR) "$(MPAS_NUOPC_LIBDIR)"; fi
+else
+	@echo "WARNING: MPAS_NUOPC_LIBDIR must be manually removed ($(MPAS_NUOPC_LIBDIR))."
+endif
+ifneq ($(filter $(MPAS_DIR)/%,$(abspath $(MPAS_NUOPC_MODDIR))),)
+	if [ -d "$(MPAS_NUOPC_MODDIR)" ]; then $(RMDIR) "$(MPAS_NUOPC_MODDIR)"; fi
+else
+	@echo "WARNING: MPAS_NUOPC_MODDIR must be manually removed ($(MPAS_NUOPC_MODDIR))."
+endif
+ifneq ($(MPAS_DIR),$(abspath $(MPAS_NUOPC_PREFIX)))
+ifneq ($(filter $(MPAS_DIR)/%,$(abspath $(MPAS_NUOPC_PREFIX))),)
+	if [ -d "$(MPAS_NUOPC_PREFIX)" ]; then $(RMDIR) "$(MPAS_NUOPC_PREFIX)"; fi
+else
+	@echo "WARNING: MPAS_NUOPC_PREFIX must be manually removed ($(MPAS_NUOPC_PREFIX))."
+endif
+endif
 
 core_error:
 	@echo ""
@@ -1646,6 +1706,7 @@ errmsg:
 	@echo "    MPAS_ESMF=opt  - Selects the ESMF library to be used for MPAS. Options are:"
 	@echo "                     MPAS_ESMF=embedded - Use the embedded ESMF timekeeping library (default)"
 	@echo "                     MPAS_ESMF=external - Use an external ESMF library, determined by ESMFMKFILE"
+	@echo "    NUOPC=true - builds NUOPC library (libmpas_nuopc.a) and installs to lib/ with mod files to mod/. Default is false."
 	@echo ""
 	@echo "Ensure that NETCDF, PNETCDF, PIO, and PAPI (if USE_PAPI=true) are environment variables"
 	@echo "that point to the absolute paths for the libraries."
