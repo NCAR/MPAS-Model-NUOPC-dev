@@ -340,6 +340,7 @@ include 'mpif.h'
       dminfo % nprocs = 1
       dminfo % initialized_mpi = .false.
 #endif
+      dminfo % initialized_esmf = .false.
 
    end subroutine mpas_dmpar_init!}}}
 

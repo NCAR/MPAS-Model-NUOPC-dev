@@ -16,6 +16,7 @@
 #endif
      integer :: nprocs, my_proc_id
      logical :: initialized_mpi
+     logical :: initialized_esmf
 
      ! Add variables specific to block decomposition. {{{
      ! These are used in mpas_block_decomp.F

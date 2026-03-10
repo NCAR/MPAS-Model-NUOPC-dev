@@ -84,39 +84,26 @@ module mpas_timekeeping
    contains
 
 
-   subroutine mpas_timekeeping_init(calendar)
+   subroutine mpas_timekeeping_init(calendar, initialized_esmf)
 
       implicit none
 
       character (len=*), intent(in) :: calendar 
+      logical, intent(out) :: initialized_esmf
 
+      initialized_esmf = .false.
       if (trim(calendar) == 'gregorian') then
          TheCalendar = MPAS_GREGORIAN
-#ifndef MPAS_NO_ESMF_INIT
-#ifndef MPAS_EXTERNAL_ESMF_LIB
-         call ESMF_Initialize(defaultCalendar=ESMF_CALKIND_GREGORIAN)
-#else
-         call ESMF_Initialize(defaultCalKind=ESMF_CALKIND_GREGORIAN)
-#endif
-#endif
+         call mpas_esmf_init(ESMF_CALKIND_GREGORIAN)
       else if (trim(calendar) == 'gregorian_noleap') then
          TheCalendar = MPAS_GREGORIAN_NOLEAP
-#ifndef MPAS_NO_ESMF_INIT
-#ifndef MPAS_EXTERNAL_ESMF_LIB
-         call ESMF_Initialize(defaultCalendar=ESMF_CALKIND_NOLEAP)
-#else
-         call ESMF_Initialize(defaultCalKind=ESMF_CALKIND_NOLEAP)
-#endif
-#endif
+         call mpas_esmf_init(ESMF_CALKIND_NOLEAP)
       else if (trim(calendar) == '360day') then
         TheCalendar = MPAS_360DAY
-#ifndef MPAS_NO_ESMF_INIT
 #ifndef MPAS_EXTERNAL_ESMF_LIB
-!        call ESMF_Initialize(defaultCalendar=ESMF_CALKIND_360DAY)
          call mpas_log_write('mpas_timekeeping_init: 360-day calendar not supported with the built-in ESMF timekeeping library', MPAS_LOG_ERR)
 #else
-         call ESMF_Initialize(defaultCalKind=ESMF_CALKIND_360DAY)
-#endif
+         call mpas_esmf_init(ESMF_CALKIND_360DAY)
 #endif
       else
          call mpas_log_write('mpas_timekeeping_init: Invalid calendar type', MPAS_LOG_ERR)
@@ -124,16 +111,37 @@ module mpas_timekeeping
 
       yearWidth = 4
 
+      contains
+
+      subroutine mpas_esmf_init(calkind)
+         type(ESMF_CalKind_Flag), intent(in) :: calkind
+         integer :: rc
+
+         initialized_esmf = .false.
+#ifndef MPAS_NO_ESMF_INIT
+         if (.not. ESMF_IsInitialized()) then
+#ifndef MPAS_EXTERNAL_ESMF_LIB
+            call ESMF_Initialize(defaultCalendar=calkind, rc=rc)
+#else
+            call ESMF_Initialize(defaultCalKind=calkind, rc=rc)
+#endif
+            if (rc /= ESMF_SUCCESS) then
+               call mpas_log_write('mpas_timekeeping_init: ESMF_Initialize failed', MPAS_LOG_ERR)
+            else
+               initialized_esmf = .true.
+            end if
+         end if
+#endif
+      end subroutine mpas_esmf_init
+
    end subroutine mpas_timekeeping_init
 
 
-   subroutine mpas_timekeeping_finalize()
-
+   subroutine mpas_timekeeping_finalize(initialized_esmf)
       implicit none
+      logical, intent(in) :: initialized_esmf
 
-#ifndef MPAS_NO_ESMF_INIT
-      call ESMF_Finalize()
-#endif
+      if (initialized_esmf) call ESMF_Finalize()
 
    end subroutine mpas_timekeeping_finalize
 

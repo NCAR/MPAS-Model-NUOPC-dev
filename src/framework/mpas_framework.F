@@ -108,10 +108,10 @@ module mpas_framework
 #endif
 
       if (present(calendar)) then
-         call mpas_timekeeping_init(calendar)
+         call mpas_timekeeping_init(calendar, domain % dminfo % initialized_esmf)
       else
          call mpas_pool_get_config(domain % configs, 'config_calendar_type', config_calendar_type)
-         call mpas_timekeeping_init(config_calendar_type)
+         call mpas_timekeeping_init(config_calendar_type, domain % dminfo % initialized_esmf)
       end if
 
       !
@@ -185,7 +185,7 @@ module mpas_framework
 
       call mpas_finish_block_proc_list(dminfo)
 
-      call mpas_timekeeping_finalize()
+      call mpas_timekeeping_finalize(dminfo % initialized_esmf)
 
       call mpas_deallocate_domain(domain)
 
