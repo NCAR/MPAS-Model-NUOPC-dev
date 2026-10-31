@@ -1,926 +1,610 @@
 #include "mpas_nuopc_macros.h"
 
-#ifndef DEBUG
-#define DEBUG .true.
-#endif
-
 module mpas_nuopc_geom
-  use mpi
   use esmf
-  use netcdf
-  use nuopc
-  use mpas_derived_types, only: mpas_pool_type
+  use mpas_kind_types, only: RKIND
   use mpas_derived_types, only: domain_type
-  use mpas_derived_types, only: mpas_pool_type
-  use mpas_derived_types, only: StrKIND
-  use mpas_derived_types, only: MPAS_STREAM_PROPERTY_FILENAME
-  use mpas_derived_types, only: MPAS_STREAM_MGR_NOERR
-  use mpas_pool_routines, only: mpas_pool_get_subpool
-  use mpas_pool_routines, only: mpas_pool_get_dimension
-  use mpas_pool_routines, only: mpas_pool_get_array
-  use mpas_pool_routines, only: mpas_pool_get_config
-  use mpas_stream_manager, only: MPAS_stream_mgr_get_property
-  use mpas_dmpar, only: mpas_dmpar_sum_int
-  use netcdf
-  use iso_fortran_env, only : real64, int32
-  implicit none
+  use mpas_nuopc_struct, only: struct_class, new_struct
+  use mpas_nuopc_parallelinfo, only: parallelinfo_class, new_parallelinfo
 
-  public mpas_distgridcreate
-  public mpas_meshcreate
+  implicit none
+  private
+
+  integer, parameter :: OCEAN = 0
+  integer, parameter :: LAND = 1
+
+  type :: mesh_class
+    type(ESMF_DistGrid) :: esmfdistgrid
+    type(ESMF_Mesh) :: esmfmesh
+    logical :: on_a_sphere
+    integer :: nElem = -1
+    integer :: nOwnElem = -1
+    integer :: nNodes = -1
+    integer :: nRevElem = -1
+    integer, allocatable :: elemMask(:)
+    logical, allocatable :: landMask(:)
+    logical, allocatable :: oceanMask(:)
+    contains
+      procedure :: destroy => mesh_destroy
+      procedure :: print_distgrid => distgrid_print
+      procedure :: print_mesh => mesh_print
+  end type mesh_class
+
+  interface new_mesh
+    module procedure mesh_create
+  end interface new_mesh
+
+  public :: mesh_class
+  public :: new_mesh
 
 contains
 
-  subroutine check_nc(status, where)
-    integer, intent(in) :: status
-    character(len=*), intent(in) :: where
-    if (status /= nf90_noerr) then
-      write(*,'(A)') 'NetCDF error in '//trim(where)//': '//trim(nf90_strerror(status))
-      error stop 1
-    end if
-  end subroutine check_nc
+  !-----------------------------------------------------------------------
+  ! create a surface mask from a given element mask
+  pure function mesh_surfaceMask(elemMask, sfcType) result(sfcTypeMask)
+    ! arguments
+    integer, intent(in) :: elemMask(:)
+    integer, intent(in) :: sfcType
+    ! return value
+    logical, allocatable :: sfcTypeMask(:)
+
+    allocate(sfcTypeMask(size(elemMask)))
+    sfcTypeMask = (elemMask == sfcType)
+  end function mesh_surfaceMask
 
   !-----------------------------------------------------------------------
-  ! Create an ESMF mesh from the MPAS domain and grid file
-  function mpas_meshcreate(distgrid, domain, rc) result(mesh)
-    !> Build the ESMF mesh matching the MPAS decomposition.
-    !>
-    !> Errors here abort the whole job rather than returning. Every failure point
-    !> below sits next to a collective -- the barrier, or ESMF_MeshCreate, whose
-    !> file conversion runs on PET0 while the others wait inside it -- so a local
-    !> return would strand the remaining PETs and turn a clean error into a
-    !> walltime kill. rc is still set so callers can react if that ever changes.
+  ! checks connectivity before building element and node lists
+  subroutine mesh_checkConnectivity(nOwnElem, maxEdges, nVertices, &
+      nEdgesOnCell, verticesOnCell, rc)
     ! arguments
-    type(ESMF_DistGrid), intent(in) :: distgrid
-    type(domain_type), intent(in) :: domain
+    integer, intent(in) :: nOwnElem
+    integer, intent(in) :: maxEdges
+    integer, intent(in) :: nVertices
+    integer, intent(in) :: nEdgesOnCell(:)
+    integer, intent(in) :: verticesOnCell(:,:)
     integer, intent(out) :: rc
-    ! return value
-    type(ESMF_Mesh) :: mesh
     ! local variables
-    character(len=:), allocatable :: mpas_grid_file, mesh_file
-    type(ESMF_VM) :: vm
-    integer :: localPet
-    type(ESMF_FileFormat_Flag) :: fileFormat
-    logical :: exists
-    logical :: on_a_sphere
+    integer :: iCell
+    integer :: nc
+    character(*), parameter :: method = "mesh_checkConnectivity"
 
     rc = ESMF_SUCCESS
 
-    mpas_grid_file = get_mpas_grid_filename(domain)
-
-    ! SCRIP describes cells by corner lat/lon, so it can only carry a spherical
-    ! mesh. A planar MPAS mesh keeps its coordinates in xCell/yCell and
-    ! xVertex/yVertex, and goes out as an ESMF unstructured mesh in Cartesian
-    ! (kilometre) coordinates instead.
-    on_a_sphere = mpas_mesh_on_a_sphere(domain, rc=rc)
-    ESMF_ERR_ABORT(rc)
-    if (on_a_sphere) then
-      mesh_file  = mpas_mesh_tmp_filename(mpas_grid_file, '.tmp.scrip.nc')
-      fileFormat = ESMF_FILEFORMAT_SCRIP
-    else
-      mesh_file  = mpas_mesh_tmp_filename(mpas_grid_file, '.tmp.esmfmesh.nc')
-      fileFormat = ESMF_FILEFORMAT_ESMFMESH
+    ! check that the number of edges is between 3 and maxEdges
+    if (any(nEdgesOnCell(1:nOwnElem) < 3) .or. &
+        any(nEdgesOnCell(1:nOwnElem) > maxEdges)) then
+      call ESMF_LogSetError( &
+        ESMF_RC_OBJ_INIT, &
+        msg="nEdgesOnCell outside [3, maxEdges]", &
+        line=__LINE__, file=__FILE__, method=method, &
+        rcToReturn=rc &
+      )
+      return
     end if
 
-    ! Only one PET generates the file. Every PET used to write the whole thing
-    ! concurrently, which raced on the same bytes; the others wait here instead.
-    ! Note mpas_distgridcreate() still derives its rank from the *global* VM, so
-    ! both assume the component owns every PET.
-    call ESMF_VMGetCurrent(vm, rc=rc)
-    ESMF_ERR_ABORT(rc)
-    call ESMF_VMGet(vm, localPet=localPet, rc=rc)
-    ESMF_ERR_ABORT(rc)
-
-    if (localPet == 0) then
-      inquire(file=trim(mesh_file), exist=exists)
-      if (.not. exists) then
-        if (on_a_sphere) then
-          call mpas_to_scrip_mesh(mpas_grid_file, mesh_file)
-        else
-          call mpas_to_esmf_mesh(mpas_grid_file, mesh_file)
-        end if
+    ! check that the vertices is between 1 and nVertices
+    do iCell = 1, nOwnElem
+      nc = nEdgesOnCell(iCell)
+      if (any(verticesOnCell(1:nc, iCell) < 1) .or. &
+          any(verticesOnCell(1:nc, iCell) > nVertices)) then
+        call ESMF_LogSetError( &
+          ESMF_RC_OBJ_INIT, &
+          msg="verticesOnCell of an owned cell is not a local vertex", &
+          line=__LINE__, file=__FILE__, method=method, &
+          rcToReturn=rc &
+        )
+        return
       end if
-    end if
-    call ESMF_VMBarrier(vm, rc=rc)
-    ESMF_ERR_ABORT(rc)
-
-    mesh = ESMF_MeshCreate(filename=mesh_file, &
-      elementDistgrid=distgrid, &
-      fileformat=fileFormat, rc=rc)
-    ESMF_ERR_ABORT(rc)
-
-    if (DEBUG) then
-      call ESMF_MeshWrite(mesh, "mpas_mesh_from_file", rc=rc)
-      ESMF_ERR_ABORT(rc)
-    end if
-
-  end function mpas_meshcreate
+    end do
+  end subroutine mesh_checkConnectivity
 
   !-----------------------------------------------------------------------
-  ! Create an ESMF distributed grid from the MPAS domain
-  ! The sequence index is derived from the local-to-global cell mapping
-  ! and includes only the owned cells.
-  function mpas_distgridcreate(domain, rc) result(dist_grid)
+  ! element connectivity and coordinates for an MPAS mesh on the sphere
+  subroutine mesh_element_info_sphere(meshStruct, parallelInfo, &
+      nNodes, nodeIds, nodeCoords, nodeOwners, &
+      elementIds, elementTypes, elementConn, elementCoords, elementArea, &
+      coordSys, nRevElem, rc)
     ! arguments
-    type(domain_type), intent(in) :: domain
-    integer, intent(inout) :: rc
-    ! return value
-    type(ESMF_DistGrid) :: dist_grid
+    type(struct_class), intent(in) :: meshStruct
+    type(parallelinfo_class), intent(in) :: parallelInfo
+    integer, intent(out) :: nNodes
+    integer, allocatable, intent(out) :: nodeIds(:)
+    integer, allocatable, intent(out) :: nodeOwners(:)
+    real(ESMF_KIND_R8), allocatable, intent(out) :: nodeCoords(:)
+    integer, allocatable, intent(out) :: elementIds(:)
+    integer, allocatable, intent(out) :: elementTypes(:)
+    integer, allocatable, intent(out) :: elementConn(:)
+    real(ESMF_KIND_R8), allocatable, intent(out) :: elementCoords(:)
+    real(ESMF_KIND_R8), allocatable, intent(out) :: elementArea(:)
+    type(ESMF_CoordSys_Flag), intent(out) :: coordSys
+    integer, intent(out) :: nRevElem
+    integer, intent(out) :: rc
     ! local variables
-    type(mpas_pool_type), pointer :: mesh
-    integer, pointer :: nCells
-    integer, pointer :: nCellsSolve
+    real(ESMF_KIND_R8), parameter :: REARTH = 6.37122e6_ESMF_KIND_R8
+    integer :: nCells, nCellsOwn
+    integer :: maxEdges, nVertices, vertexDegree
     integer, dimension(:), pointer :: indexToCellID
-    integer, allocatable :: seqIndex(:)
-    integer :: nCellsHalo
-    integer :: nCellsGlobal
-    character(*), parameter :: method = "mpas_distgridcreate"
+    integer, dimension(:), pointer :: indexToVertexID
+    integer, dimension(:), pointer :: nEdgesOnCell
+    integer, dimension(:,:), pointer :: verticesOnCell
+    integer, dimension(:,:), pointer :: cellsOnVertex
+    real(RKIND), dimension(:), pointer :: areaCell
+    real(RKIND) :: sphere_radius
+    real(RKIND), pointer :: cellLon(:)
+    real(RKIND), pointer :: cellLat(:)
+    real(RKIND), pointer :: vertLon(:)
+    real(RKIND), pointer :: vertLat(:)
+    integer, allocatable :: nodeMap(:)
+    integer, allocatable :: nodeVert(:)
+    integer, allocatable :: nodeIdx(:)
+    real(ESMF_KIND_R8) :: winding, radius, rad2deg
+    integer :: iCell, iNode, k, v, nc, pos
+    character(*), parameter :: method = "mesh_element_info_sphere"
 
     rc = ESMF_SUCCESS
 
-    ! get the mesh decomposition information
-    call mpas_pool_get_subpool(domain%blocklist%structs, 'mesh', mesh)
-    call mpas_pool_get_dimension(mesh, 'nCells', nCells)
-    call mpas_pool_get_dimension(mesh, 'nCellsSolve', nCellsSolve)
-    call mpas_pool_get_array(mesh, 'indexToCellID', indexToCellID)
-    call mpas_dmpar_sum_int(domain%dminfo, nCellsSolve, nCellsGlobal)
-    nCellsHalo = nCells - nCellsSolve
+    coordSys = ESMF_COORDSYS_SPH_DEG
 
-    ! allocate and fill
-    allocate(seqIndex(nCellsSolve))
-    seqIndex(1:nCellsSolve) = indexToCellID(1:nCellsSolve)
-
-    ! print information about the sequence index range
-    write(*,"(1(A,A),4(A,I0))") "MPAS: ", method, &
-      " my_proc=", domain%dminfo%my_proc_id, &
-      " LocalSolverCells=", nCellsSolve, &
-      " LocalHaloCells=", nCellsHalo, &
-      " GlobalCells=", nCellsGlobal
-
-    dist_grid = ESMF_DistGridCreate(arbSeqIndexList=seqIndex, rc=rc)
+    call meshStruct%getDimCopy('nCells', nCells, rc=rc)
     ESMF_ERR_RETURN(rc)
-  end function mpas_distgridcreate
+    call meshStruct%getDimCopy('nCellsSolve', nCellsOwn, rc=rc)
+    ESMF_ERR_RETURN(rc)
+    call meshStruct%getDimCopy('maxEdges', maxEdges, rc=rc)
+    ESMF_ERR_RETURN(rc)
+    call meshStruct%getDimCopy('nVertices', nVertices, rc=rc)
+    ESMF_ERR_RETURN(rc)
+    call meshStruct%getDimCopy('vertexDegree', vertexDegree, rc=rc)
+    ESMF_ERR_RETURN(rc)
+    call meshStruct%getArrayPtr('indexToCellID', indexToCellID, rc=rc)
+    ESMF_ERR_RETURN(rc)
+    call meshStruct%getArrayPtr('indexToVertexID', indexToVertexID, rc=rc)
+    ESMF_ERR_RETURN(rc)
+    call meshStruct%getArrayPtr('nEdgesOnCell', nEdgesOnCell, rc=rc)
+    ESMF_ERR_RETURN(rc)
+    call meshStruct%getArrayPtr('verticesOnCell', verticesOnCell, rc=rc)
+    ESMF_ERR_RETURN(rc)
+    call meshStruct%getArrayPtr('cellsOnVertex', cellsOnVertex, rc=rc)
+    ESMF_ERR_RETURN(rc)
+    call meshStruct%getArrayPtr('areaCell', areaCell, rc=rc)
+    ESMF_ERR_RETURN(rc)
+    call meshStruct%getArrayPtr('lonCell', cellLon, rc=rc)
+    ESMF_ERR_RETURN(rc)
+    call meshStruct%getArrayPtr('latCell', cellLat, rc=rc)
+    ESMF_ERR_RETURN(rc)
+    call meshStruct%getArrayPtr('lonVertex', vertLon, rc=rc)
+    ESMF_ERR_RETURN(rc)
+    call meshStruct%getArrayPtr('latVertex', vertLat, rc=rc)
+    ESMF_ERR_RETURN(rc)
+    call meshStruct%getConfigCopy('sphere_radius', sphere_radius, rc=rc)
+    ESMF_ERR_RETURN(rc)
 
-  !-----------------------------------------------------------------------
-  ! Get the filename of the MPAS grid file from the domain's stream manager
-  function get_mpas_grid_filename(domain) result(mpas_grid_file)
-    ! arguments
-    type(domain_type), intent(in) :: domain
-    ! return value
-    character(len=:), allocatable :: mpas_grid_file
-    ! local variables
-    character (len=StrKIND) :: filename
-    integer :: ierr
+    call mesh_checkConnectivity(nCellsOwn, maxEdges, nVertices, &
+      nEdgesOnCell, verticesOnCell, rc=rc)
+    ESMF_ERR_RETURN(rc)
 
-    ! The 'input' stream carries the mesh fields (latCell, lonCell,
-    ! verticesOnCell, ...) that mpas_to_scrip_mesh needs, so ask the stream
-    ! manager for its filename. Deriving a name from
-    ! config_block_decomp_file_prefix only works for testcases that happen to
-    ! name their mesh [testcase].grid.nc.
-    filename = ''
-    call MPAS_stream_mgr_get_property(domain % streamManager, 'input', &
-         MPAS_STREAM_PROPERTY_FILENAME, filename, ierr=ierr)
-    if (ierr /= MPAS_STREAM_MGR_NOERR .or. len_trim(filename) == 0) then
-       print *, "Error: could not get filename of MPAS 'input' stream"
-       error stop "Error: could not determine MPAS mesh file"
-    end if
-    mpas_grid_file = trim(filename)
-  end function get_mpas_grid_filename
-
-  !-----------------------------------------------------------------------
-  ! Determine the temporary filename for the MPAS mesh based on the grid
-  ! file and suffix
-  function mpas_mesh_tmp_filename(mpas_grid_file, suffix) result(mesh_file)
-    character(len=*), intent(in) :: mpas_grid_file
-    character(len=*), intent(in) :: suffix
-    character(len=:), allocatable :: mesh_file
-    integer :: i
-    i = index(trim(mpas_grid_file), '.nc', back=.true.)
-    if (i == 0) then
-       print *, "Error: mpas_grid_file ", trim(mpas_grid_file), &
-            " does not have .nc suffix"
-       error stop "Error: mpas_grid_file in incorrect format"
-    end if
-    mesh_file = mpas_grid_file(:i-1) // suffix
-  end function mpas_mesh_tmp_filename
-
-  !-----------------------------------------------------------------------
-  ! Determine if the MPAS mesh is on a sphere
-  function mpas_mesh_on_a_sphere(domain, rc) result(on_a_sphere)
-    ! arguments
-    type(domain_type), intent(in) :: domain
-    integer, intent(inout) :: rc
-    ! return value
-    logical :: on_a_sphere
-    ! local variables
-    type(mpas_pool_type), pointer :: mesh
-    logical, pointer :: mesh_on_a_sphere
-    character(*), parameter :: method = "mpas_mesh_on_a_sphere"
-
-    rc = ESMF_SUCCESS
-
-    call mpas_pool_get_subpool(domain%blocklist%structs, 'mesh', mesh)
-    call mpas_pool_get_config(mesh, 'on_a_sphere', mesh_on_a_sphere)
-    on_a_sphere = mesh_on_a_sphere
-
-    ! print information about the sequence index range
-    write(*,"(1(A,A),1(A,I0),1(A,L1))") "MPAS: ", method, &
-      " my_proc=", domain%dminfo%my_proc_id, &
-      " on_a_sphere=", on_a_sphere
-
-  end function mpas_mesh_on_a_sphere
-
-  ! Convert a *planar* MPAS mesh to the ESMF unstructured grid format
-  ! (ESMF_FILEFORMAT_ESMFMESH) in Cartesian coordinates.
-  !
-  ! SCRIP cannot represent a planar mesh: it stores only corner lat/lon, which a
-  ! planar MPAS file leaves at zero. The ESMF format instead takes explicit node
-  ! coordinates, and flags them as Cartesian by setting units='kilometers'
-  ! ('degrees' being the only other value ESMF recognises).
-  !
-  ! Periodic meshes need care. MPAS stores every coordinate inside the domain, so
-  ! a cell straddling the wrap seam has corners on the far side and would come out
-  ! spanning the whole domain. Each corner is therefore shifted by whole periods
-  ! until it sits next to its own cell centre, and corners that had to be shifted
-  ! become new nodes -- i.e. the torus is cut open along the seam. Cells still
-  ! share nodes everywhere except across the cut.
-  !
-  ! Only PET0 calls this, so all NetCDF access here is serial.
-  subroutine mpas_to_esmf_mesh(mpasFile, meshFile)
-
-    implicit none
-
-    character(len=*), intent(in) :: mpasFile
-    character(len=*), intent(in) :: meshFile
-
-    ! metres -> kilometres, the Cartesian unit ESMF understands
-    real(ESMF_KIND_R8), parameter :: M2KM = 1.0e-3_ESMF_KIND_R8
-    ! a shifted corner must land at most this multiple of the largest ordinary
-    ! centre-to-corner offset away, otherwise the inferred period is wrong
-    real(ESMF_KIND_R8), parameter :: UNWRAP_TOL = 1.5_ESMF_KIND_R8
-
-    integer :: stat, fin, fout, dimid, varid
-    integer :: nCells, nVertices, maxEdges
-    integer :: iCell, k, v, sx, sy, iNode, nNodes, nc, nReversed
-
-    ! unwrapped corners of the cell in hand, used to fix the winding
-    real(ESMF_KIND_R8), allocatable :: cx(:), cy(:)
-    integer(ESMF_KIND_I4), allocatable :: nodeIdx(:)
-
-    real(ESMF_KIND_R8), allocatable :: xCell(:), yCell(:)
-    real(ESMF_KIND_R8), allocatable :: xVertex(:), yVertex(:)
-    integer(ESMF_KIND_I4), allocatable :: verticesOnCell(:,:), nEdgesOnCell(:)
-
-    real(ESMF_KIND_R8), allocatable :: nodeCoords(:,:), centerCoords(:,:)
-    integer(ESMF_KIND_I4), allocatable :: elementConn(:,:), numElementConn(:)
-    ! nodeMap(sx+2, sy+2, v) -> node index for vertex v shifted by (sx,sy) periods
-    integer(ESMF_KIND_I4), allocatable :: nodeMap(:,:,:)
-
-    real(ESMF_KIND_R8) :: xPeriod, yPeriod, rMaxX, rMaxY, resid
-    logical :: xPeriodic, yPeriodic
-
-    integer :: dim_nodeCount, dim_elementCount, dim_maxNodePElement, dim_coordDim
-    integer :: var_nodeCoords, var_elementConn, var_numElementConn
-    integer :: var_centerCoords
-
-    ! land-ocean mask (1=land, 0=ocean)
-    integer :: var_elementMask
-    logical :: haveLandMask
-    integer(ESMF_KIND_I4), allocatable :: landMask(:)
-
-    stat = nf90_open(trim(mpasFile), nf90_nowrite, fin)
-    call check_nc(stat,  'nf90_open('//trim(mpasFile)//')')
-
-    stat = nf90_inq_dimid(fin, 'nCells', dimid)
-    call check_nc(stat,  'nf90_inq_dimid(nCells)')
-    stat = nf90_inquire_dimension(fin, dimid, len=nCells)
-    call check_nc(stat,  'nf90_inquire_dimension(nCells)')
-
-    stat = nf90_inq_dimid(fin, 'nVertices', dimid)
-    call check_nc(stat,  'nf90_inq_dimid(nVertices)')
-    stat = nf90_inquire_dimension(fin, dimid, len=nVertices)
-    call check_nc(stat,  'nf90_inquire_dimension(nVertices)')
-
-    stat = nf90_inq_dimid(fin, 'maxEdges', dimid)
-    call check_nc(stat,  'nf90_inq_dimid(maxEdges)')
-    stat = nf90_inquire_dimension(fin, dimid, len=maxEdges)
-    call check_nc(stat,  'nf90_inquire_dimension(maxEdges)')
-
-    allocate(xCell(nCells), yCell(nCells))
-    allocate(xVertex(nVertices), yVertex(nVertices))
-    allocate(nEdgesOnCell(nCells), verticesOnCell(maxEdges, nCells))
-
-    call get_r8(fin, 'xCell', xCell)
-    call get_r8(fin, 'yCell', yCell)
-    call get_r8(fin, 'xVertex', xVertex)
-    call get_r8(fin, 'yVertex', yVertex)
-
-    stat = nf90_inq_varid(fin, 'nEdgesOnCell', varid)
-    call check_nc(stat, 'nf90_inq_varid(nEdgesOnCell)')
-    stat = nf90_get_var(fin, varid, nEdgesOnCell)
-    call check_nc(stat, 'nf90_get_var(nEdgesOnCell)')
-
-    stat = nf90_inq_varid(fin, 'verticesOnCell', varid)
-    call check_nc(stat, 'nf90_inq_varid(verticesOnCell)')
-    stat = nf90_get_var(fin, varid, verticesOnCell)
-    call check_nc(stat, 'nf90_get_var(verticesOnCell)')
-
-    allocate(landMask(nCells))
-    stat = nf90_inq_varid(fin, 'landmask', varid)
-    if (stat == nf90_noerr) then
-       haveLandMask = .true.
-       stat = nf90_get_var(fin, varid, landMask)
-       call check_nc(stat, 'nf90_get_var(landMask)')
-       write(*,'(A,I0,A,I0,A)') ' -- land-sea mask: ', count(landMask == 1), &
-          ' land and ', count(landMask == 0), ' ocean cells'
-    else
-       haveLandMask = .false.
-       write(*,'(A)') ' -- WARNING: no landmask in '//trim(mpasFile)// &
-          '; elementMask not written, mesh is unmasked'
-    end if
-
-    stat = nf90_close(fin)
-    call check_nc(stat, 'nf90_close(input)')
-
-    if (any(nEdgesOnCell < 3) .or. any(nEdgesOnCell > maxEdges)) then
-       error stop 'Error: nEdgesOnCell outside [3, maxEdges]'
-    end if
-    if (any(verticesOnCell < 1) .or. any(verticesOnCell > nVertices)) then
-       error stop 'Error: verticesOnCell outside [1, nVertices]'
-    end if
-
-    ! MPAS records x_period/y_period, but older mesh files (and anything derived
-    ! from them) leave them at zero even when the mesh really is periodic, so the
-    ! periods are recovered from the geometry instead. An ordinary corner sits
-    ! within one cell radius of its centre; a corner across the seam sits nearly a
-    ! full period away. The gap between those two populations is enormous, so
-    ! splitting on half the coordinate span separates them cleanly, and
-    !     period = (smallest wrapped offset) + (largest ordinary offset)
-    ! recovers the period using only min/max over large samples.
-    call infer_period(xCell, xVertex, xPeriod, rMaxX, xPeriodic)
-    call infer_period(yCell, yVertex, yPeriod, rMaxY, yPeriodic)
-
-    if (xPeriodic) write(*,'(A,ES14.6,A)') &
-         ' -- mesh is periodic in x, inferred x_period = ', xPeriod, ' m'
-    if (yPeriodic) write(*,'(A,ES14.6,A)') &
-         ' -- mesh is periodic in y, inferred y_period = ', yPeriod, ' m'
-
-    ! Assign nodes, duplicating any corner that had to be shifted across the seam.
-    allocate(nodeMap(3, 3, nVertices))
-    allocate(elementConn(maxEdges, nCells), numElementConn(nCells))
-    allocate(cx(maxEdges), cy(maxEdges), nodeIdx(maxEdges))
+    ! Assign local nodes: one per vertex used by an owned cell.
+    allocate(nodeMap(nVertices))
+    allocate(nodeVert(nCellsOwn*maxEdges))
+    allocate(elementTypes(nCellsOwn))
+    allocate(elementConn(sum(nEdgesOnCell(1:nCellsOwn))))
+    allocate(nodeIdx(maxEdges))
     nodeMap = 0
     nNodes = 0
-    nReversed = 0
+    nRevElem = 0
+    pos = 0
 
-    do iCell = 1, nCells
-       nc = nEdgesOnCell(iCell)
-       numElementConn(iCell) = nc
+    do iCell = 1, nCellsOwn
+      nc = nEdgesOnCell(iCell)
+      elementTypes(iCell) = nc
 
-       do k = 1, nc
-          v  = verticesOnCell(k, iCell)
-          sx = period_shift(xVertex(v), xCell(iCell), xPeriod, xPeriodic)
-          sy = period_shift(yVertex(v), yCell(iCell), yPeriod, yPeriodic)
-
-          cx(k) = xVertex(v) + real(sx, ESMF_KIND_R8)*xPeriod
-          cy(k) = yVertex(v) + real(sy, ESMF_KIND_R8)*yPeriod
-
-          ! the shift must actually bring the corner home, or the period is wrong
-          resid = abs(cx(k) - xCell(iCell))
-          if (resid > UNWRAP_TOL*rMaxX) then
-             write(*,'(A,I0,A,ES14.6)') ' -- ERROR: cell ', iCell, &
-                  ' still has an x corner offset of ', resid
-             error stop 'Error: inferred x_period does not unwrap the mesh'
-          end if
-          resid = abs(cy(k) - yCell(iCell))
-          if (resid > UNWRAP_TOL*rMaxY) then
-             write(*,'(A,I0,A,ES14.6)') ' -- ERROR: cell ', iCell, &
-                  ' still has a y corner offset of ', resid
-             error stop 'Error: inferred y_period does not unwrap the mesh'
-          end if
-
-          if (nodeMap(sx+2, sy+2, v) == 0) then
-             nNodes = nNodes + 1
-             nodeMap(sx+2, sy+2, v) = nNodes
-          end if
-          nodeIdx(k) = nodeMap(sx+2, sy+2, v)
-       end do
-
-       ! ESMF wants element corners counter-clockwise. MPAS lists verticesOnCell
-       ! clockwise in the x-y plane of a planar mesh, so flip whenever the signed
-       ! area comes out negative rather than assuming one convention.
-       if (signed_area(cx(1:nc), cy(1:nc)) < 0.0_ESMF_KIND_R8) then
-          do k = 1, nc
-             elementConn(k, iCell) = nodeIdx(nc + 1 - k)
-          end do
-          nReversed = nReversed + 1
-       else
-          elementConn(1:nc, iCell) = nodeIdx(1:nc)
-       end if
-
-       ! ESMF reads only numElementConn entries; pad the rest with _FillValue
-       do k = nc+1, maxEdges
-          elementConn(k, iCell) = -1
-       end do
-    end do
-
-    allocate(nodeCoords(2, nNodes))
-    do v = 1, nVertices
-       do sy = -1, 1
-          do sx = -1, 1
-             iNode = nodeMap(sx+2, sy+2, v)
-             if (iNode > 0) then
-                nodeCoords(1, iNode) = &
-                     (xVertex(v) + real(sx, ESMF_KIND_R8)*xPeriod) * M2KM
-                nodeCoords(2, iNode) = &
-                     (yVertex(v) + real(sy, ESMF_KIND_R8)*yPeriod) * M2KM
-             end if
-          end do
-       end do
-    end do
-
-    allocate(centerCoords(2, nCells))
-    centerCoords(1, :) = xCell * M2KM
-    centerCoords(2, :) = yCell * M2KM
-
-    write(*,'(A,I0,A,I0,A,I0,A)') ' -- ESMF mesh: ', nCells, ' elements, ', &
-         nNodes, ' nodes (', nNodes - nVertices, ' duplicated along the seam)'
-    write(*,'(A,I0,A,I0)') ' -- corner order reversed to counter-clockwise for ', &
-         nReversed, ' cells of ', nCells
-
-    ! Write the ESMF unstructured grid file. NetCDF declares dimensions
-    ! slowest-varying first, so the dimid arrays below are the reverse of the
-    ! shape as it appears in ncdump.
-    stat = nf90_create(trim(meshFile), ior(nf90_clobber, nf90_netcdf4), fout)
-    call check_nc(stat, 'nf90_create('//trim(meshFile)//')')
-
-    stat = nf90_def_dim(fout, 'nodeCount', nNodes, dim_nodeCount)
-    call check_nc(stat, 'nf90_def_dim(nodeCount)')
-    stat = nf90_def_dim(fout, 'elementCount', nCells, dim_elementCount)
-    call check_nc(stat, 'nf90_def_dim(elementCount)')
-    stat = nf90_def_dim(fout, 'maxNodePElement', maxEdges, dim_maxNodePElement)
-    call check_nc(stat, 'nf90_def_dim(maxNodePElement)')
-    stat = nf90_def_dim(fout, 'coordDim', 2, dim_coordDim)
-    call check_nc(stat, 'nf90_def_dim(coordDim)')
-
-    stat = nf90_def_var(fout, 'nodeCoords', nf90_double, &
-         (/dim_coordDim, dim_nodeCount/), var_nodeCoords)
-    call check_nc(stat, 'nf90_def_var(nodeCoords)')
-    stat = nf90_put_att(fout, var_nodeCoords, 'units', 'kilometers')
-    call check_nc(stat, 'nf90_put_att(nodeCoords:units)')
-
-    stat = nf90_def_var(fout, 'elementConn', nf90_int, &
-         (/dim_maxNodePElement, dim_elementCount/), var_elementConn)
-    call check_nc(stat, 'nf90_def_var(elementConn)')
-    stat = nf90_put_att(fout, var_elementConn, 'long_name', &
-         'Node indices that define the element connectivity')
-    call check_nc(stat, 'nf90_put_att(elementConn:long_name)')
-    stat = nf90_put_att(fout, var_elementConn, '_FillValue', -1)
-    call check_nc(stat, 'nf90_put_att(elementConn:_FillValue)')
-
-    stat = nf90_def_var(fout, 'numElementConn', nf90_int, &
-         (/dim_elementCount/), var_numElementConn)
-    call check_nc(stat, 'nf90_def_var(numElementConn)')
-    stat = nf90_put_att(fout, var_numElementConn, 'long_name', &
-         'Number of nodes per element')
-    call check_nc(stat, 'nf90_put_att(numElementConn:long_name)')
-
-    stat = nf90_def_var(fout, 'centerCoords', nf90_double, &
-         (/dim_coordDim, dim_elementCount/), var_centerCoords)
-    call check_nc(stat, 'nf90_def_var(centerCoords)')
-    stat = nf90_put_att(fout, var_centerCoords, 'units', 'kilometers')
-    call check_nc(stat, 'nf90_put_att(centerCoords:units)')
-
-    ! elementMask is optional. The values use MPAS's landmask (1=land, 0=ocean)
-    if (haveLandMask) then
-       stat = nf90_def_var(fout, 'elementMask', nf90_int, &
-            (/dim_elementCount/), var_elementMask)
-       call check_nc(stat, 'nf90_def_var(elementMask)')
-       stat = nf90_put_att(fout, var_elementMask, 'long_name', &
-            'land-ocean mask (1=land, 0=ocean)')
-       call check_nc(stat, 'nf90_put_att(elementMask:long_name)')
-    end if
-
-    ! elementArea is optional; ESMF derives areas from the geometry unless
-    ! addUserArea is requested, so it is not written here.
-
-    stat = nf90_put_att(fout, nf90_global, 'gridType', 'unstructured mesh')
-    call check_nc(stat, 'nf90_put_att(gridType)')
-    stat = nf90_put_att(fout, nf90_global, 'version', '0.9')
-    call check_nc(stat, 'nf90_put_att(version)')
-    stat = nf90_put_att(fout, nf90_global, 'inputFile', trim(mpasFile))
-    call check_nc(stat, 'nf90_put_att(inputFile)')
-
-    stat = nf90_enddef(fout)
-    call check_nc(stat, 'nf90_enddef')
-
-    stat = nf90_put_var(fout, var_nodeCoords, nodeCoords)
-    call check_nc(stat, 'nf90_put_var(nodeCoords)')
-    stat = nf90_put_var(fout, var_elementConn, elementConn)
-    call check_nc(stat, 'nf90_put_var(elementConn)')
-    stat = nf90_put_var(fout, var_numElementConn, numElementConn)
-    call check_nc(stat, 'nf90_put_var(numElementConn)')
-    stat = nf90_put_var(fout, var_centerCoords, centerCoords)
-    call check_nc(stat, 'nf90_put_var(centerCoords)')
-    if (haveLandMask) then
-       stat = nf90_put_var(fout, var_elementMask, landMask)
-       call check_nc(stat, 'nf90_put_var(elementMask)')
-    end if
-
-    stat = nf90_close(fout)
-    call check_nc(stat, 'nf90_close(output)')
-
-  contains
-
-    subroutine get_r8(ncid, name, values)
-      !> MPAS planar coordinates are stored as float; NetCDF converts on read.
-      integer, intent(in) :: ncid
-      character(len=*), intent(in) :: name
-      real(ESMF_KIND_R8), intent(out) :: values(:)
-      integer :: vid, st
-      st = nf90_inq_varid(ncid, name, vid)
-      call check_nc(st, 'nf90_inq_varid('//name//')')
-      st = nf90_get_var(ncid, vid, values)
-      call check_nc(st, 'nf90_get_var('//name//')')
-    end subroutine get_r8
-
-    subroutine infer_period(cellCoord, vertCoord, period, rMax, isPeriodic)
-      real(ESMF_KIND_R8), intent(in)  :: cellCoord(:), vertCoord(:)
-      real(ESMF_KIND_R8), intent(out) :: period, rMax
-      logical, intent(out) :: isPeriodic
-
-      real(ESMF_KIND_R8) :: half, d, wrapMin
-      integer :: ic, kk, vv
-
-      half    = 0.5_ESMF_KIND_R8 * (maxval(vertCoord) - minval(vertCoord))
-      rMax    = 0.0_ESMF_KIND_R8
-      wrapMin = huge(1.0_ESMF_KIND_R8)
-
-      do ic = 1, nCells
-         do kk = 1, nEdgesOnCell(ic)
-            vv = verticesOnCell(kk, ic)
-            d  = abs(vertCoord(vv) - cellCoord(ic))
-            if (d > half) then
-               wrapMin = min(wrapMin, d)   ! corner sits across the seam
-            else
-               rMax    = max(rMax, d)      ! ordinary centre-to-corner offset
-            end if
-         end do
+      do k = 1, nc
+        v = verticesOnCell(k, iCell)
+        if (nodeMap(v) == 0) then
+          nNodes = nNodes + 1
+          nodeMap(v) = nNodes
+          nodeVert(nNodes) = v
+        end if
+        nodeIdx(k) = nodeMap(v)
       end do
 
-      isPeriodic = (wrapMin < huge(1.0_ESMF_KIND_R8))
-      if (isPeriodic) then
-         period = wrapMin + rMax
+      ! ESMF wants element corners counter-clockwise (seen from outside the
+      ! sphere). Flip whenever the winding comes out negative rather than
+      ! assuming MPAS's convention.
+      winding = sphere_winding( &
+        real(vertLon(verticesOnCell(1:nc, iCell)), ESMF_KIND_R8), &
+        real(vertLat(verticesOnCell(1:nc, iCell)), ESMF_KIND_R8), &
+        real(cellLon(iCell), ESMF_KIND_R8), &
+        real(cellLat(iCell), ESMF_KIND_R8))
+      if (winding < 0.0_ESMF_KIND_R8) then
+        do k = 1, nc
+          elementConn(pos + k) = nodeIdx(nc + 1 - k)
+        end do
+        nRevElem = nRevElem + 1
       else
-         period = 0.0_ESMF_KIND_R8
+        elementConn(pos+1:pos+nc) = nodeIdx(1:nc)
       end if
+      pos = pos + nc
+    end do
 
-      ! guard against a mesh so coarse that no corner counts as "ordinary"
-      if (rMax <= 0.0_ESMF_KIND_R8) then
-         error stop 'Error: could not measure cell size while inferring period'
-      end if
-    end subroutine infer_period
+    ! Node IDs are the MPAS global vertex IDs.
+    rad2deg = 180.0_ESMF_KIND_R8 / acos(-1.0_ESMF_KIND_R8)
+    allocate(nodeIds(nNodes), nodeCoords(2*nNodes))
+    do iNode = 1, nNodes
+      v = nodeVert(iNode)
+      nodeIds(iNode) = indexToVertexID(v)
+      nodeCoords(2*iNode-1) = modulo(vertLon(v)*rad2deg, 360.0_ESMF_KIND_R8)
+      nodeCoords(2*iNode)   = vertLat(v)*rad2deg
+    end do
+    nodeOwners = node_owners(nodeVert(1:nNodes), rc=rc)
+    ESMF_ERR_RETURN(rc)
 
-    pure function signed_area(px, py) result(a)
-      !> shoelace formula; positive when the corners run counter-clockwise
-      real(ESMF_KIND_R8), intent(in) :: px(:), py(:)
-      real(ESMF_KIND_R8) :: a
+    allocate(elementIds(nCellsOwn))
+    elementIds = indexToCellID(1:nCellsOwn)
+    allocate(elementCoords(2*nCellsOwn), elementArea(nCellsOwn))
+    radius = real(sphere_radius, ESMF_KIND_R8)
+    if (radius <= 0.0_ESMF_KIND_R8) radius = REARTH
+    do iCell = 1, nCellsOwn
+      elementCoords(2*iCell-1) = modulo(cellLon(iCell)*rad2deg, 360.0_ESMF_KIND_R8)
+      elementCoords(2*iCell)   = cellLat(iCell)*rad2deg
+    end do
+    elementArea = real(areaCell(1:nCellsOwn), ESMF_KIND_R8) / (radius*radius)
+
+    contains
+
+    function node_owners(verts, rc) result(owners)
+      !> Owner of each node (at vertex verts(i)): the owner of the cell with
+      !> the lowest global ID among the cells around the vertex. Those cells
+      !> are all owned or in halo layer 1, so every PET that holds the node
+      !> picks the same owner, and the owner always has the node in one of
+      !> its own elements, as ESMF requires.
+      integer, intent(in) :: verts(:)
+      integer, intent(out) :: rc
+      integer :: owners(size(verts))
+      integer, allocatable :: elemOwner(:)
+      integer :: i, j, c, vv, best
+      character(len=32) :: vid
+
+      rc = ESMF_SUCCESS
+
+      elemOwner = parallelInfo%getElemOwners(nCells, nCellsOwn, rc=rc)
+      ESMF_ERR_RETURN(rc)
+
+      do i = 1, size(verts)
+        vv = verts(i)
+        owners(i) = -1
+        best = huge(0)
+        do j = 1, vertexDegree
+          c = cellsOnVertex(j, vv)
+          if (c < 1 .or. c > nCells) cycle
+          if (indexToCellID(c) < best) then
+            best = indexToCellID(c)
+            owners(i) = elemOwner(c)
+          end if
+        end do
+        if (owners(i) < 0) then
+          write(vid, '(I0)') indexToVertexID(vv)
+          call ESMF_LogSetError( &
+            ESMF_RC_OBJ_INIT, &
+            msg="No owner found for vertex "//trim(vid), &
+            line=__LINE__, file=__FILE__, method=method, &
+            rcToReturn=rc &
+          )
+          return
+        end if
+      end do
+    end function node_owners
+
+    pure function sphere_winding(plon, plat, clon, clat) result(w)
+      !> sum of (p_k x p_k+1) . c over the corners of a spherical polygon around
+      !> centre c (all lon/lat in radians); positive when the corners run
+      !> counter-clockwise seen from outside the sphere
+      real(ESMF_KIND_R8), intent(in) :: plon(:), plat(:), clon, clat
+      real(ESMF_KIND_R8) :: w
+      real(ESMF_KIND_R8) :: c(3), p(3), q(3)
       integer :: kk, nk
-      nk = size(px)
-      a  = 0.0_ESMF_KIND_R8
+      nk = size(plon)
+      c = unit_vector(clon, clat)
+      w = 0.0_ESMF_KIND_R8
       do kk = 1, nk
-         a = a + px(kk)*py(mod(kk, nk) + 1) - px(mod(kk, nk) + 1)*py(kk)
+        p = unit_vector(plon(kk), plat(kk))
+        q = unit_vector(plon(mod(kk, nk) + 1), plat(mod(kk, nk) + 1))
+        w = w + c(1)*(p(2)*q(3) - p(3)*q(2)) &
+              + c(2)*(p(3)*q(1) - p(1)*q(3)) &
+              + c(3)*(p(1)*q(2) - p(2)*q(1))
       end do
-      a = 0.5_ESMF_KIND_R8 * a
-    end function signed_area
+    end function sphere_winding
 
-    pure function period_shift(vertCoord, cellCoord, period, isPeriodic) result(s)
-      !> whole periods to add to vertCoord to bring it alongside cellCoord
-      real(ESMF_KIND_R8), intent(in) :: vertCoord, cellCoord, period
-      logical, intent(in) :: isPeriodic
-      integer :: s
-      if (isPeriodic .and. period > 0.0_ESMF_KIND_R8) then
-         s = -nint((vertCoord - cellCoord) / period)
-      else
-         s = 0
-      end if
-    end function period_shift
+    pure function unit_vector(lon, lat) result(u)
+      real(ESMF_KIND_R8), intent(in) :: lon, lat
+      real(ESMF_KIND_R8) :: u(3)
+      u = (/ cos(lat)*cos(lon), cos(lat)*sin(lon), sin(lat) /)
+    end function unit_vector
 
-  end subroutine mpas_to_esmf_mesh
+  end subroutine mesh_element_info_sphere
 
-  ! Convert MPAS mesh to scrip format. Based on
-  ! mpas-dev.github.io/MPAS-Tools/0.24.0/_modules/mpas_tools/scrip/from_mpas.html
-  subroutine mpas_to_scrip_mesh(mpasFile, scripFile, useLandIceMask)
+  !-----------------------------------------------------------------------
+  ! create distributed grid for the mesh
+  function mesh_distGridCreate(meshStruct, nOwnElem, rc) result(distGrid)
+    ! arguments
+    type(struct_class), intent(in) :: meshStruct
+    integer, intent(in) :: nOwnElem
+    integer, intent(out) :: rc
+    ! return value
+    type(ESMF_DistGrid) :: distGrid
+    ! local variables
+    integer, allocatable :: seqIndex(:)
+    character(*), parameter :: method = "mesh_distGridCreate"
 
-    implicit none
+    rc = ESMF_SUCCESS
 
-    character(len=*), intent(in) :: mpasFile
-    character(len=*), intent(in) :: scripFile
-    logical, intent(in), optional :: useLandIceMask
+    call meshStruct%getArrayCopy('indexToCellID', seqIndex, nCopy=nOwnElem, rc=rc)
+    ESMF_ERR_RETURN(rc)
+    distGrid = ESMF_DistGridCreate(arbSeqIndexList=seqIndex, rc=rc)
+    ESMF_ERR_RETURN(rc)
+  end function mesh_distGridCreate
 
-    logical :: doLandIceMask
-    integer :: stat
-    integer :: fin, fout
-    integer :: dimid, nCells, nVertices, maxVertices
-    integer :: varid
+  !-----------------------------------------------------------------------
+  ! print distributed grid information
+  subroutine distgrid_print(self, writePet, rc)
+    ! arguments
+    class(mesh_class), intent(in) :: self
+    integer, intent(in) :: writePet
+    integer, intent(out) :: rc
+    ! local variables
+    logical :: doWrite
+    integer :: de_i
+    type(ESMF_VM) :: vm
+    integer :: localPet
+    integer :: deCount
+    integer(ESMF_KIND_I8), allocatable :: elementCountPDeI8(:)
+    character(*), parameter :: fmt_hdr = "(A10,1(1X,A10))"
+    character(*), parameter :: fmt_inf = "(I10,1(1X,I10))"
+    character(len=*), parameter :: method = "distgrid_print"
 
-    real(ESMF_KIND_R8), parameter :: SHR_CONST_REARTH = 6.37122e6
+    call ESMF_VMGetCurrent(vm=vm, rc=rc)
+    ESMF_ERR_RETURN(rc)
+    call ESMF_VMGet(vm, localPet=localPet, rc=rc)
+    ESMF_ERR_RETURN(rc)
+    doWrite = (localPet == writePet)
 
-    ! input arrays
-    real(ESMF_KIND_R8), allocatable :: latCell(:), lonCell(:)
-    real(ESMF_KIND_R8), allocatable :: latVertex(:), lonVertex(:)
-    real(ESMF_KIND_R8), allocatable :: areaCell(:)
-    integer(ESMF_KIND_I4), allocatable :: verticesOnCell(:,:)
-    integer(ESMF_KIND_I4), allocatable :: nEdgesOnCell(:)
-    integer(ESMF_KIND_I4), allocatable :: landIceMask1d(:)
-    integer(ESMF_KIND_I4), allocatable :: landIceMask2d(:,:)
+    if (doWrite) then
+      call ESMF_DistGridGet(distgrid=self%esmfdistgrid, deCount=deCount, rc=rc)
+      ESMF_ERR_RETURN(rc)
+      allocate(elementCountPDeI8(deCount))
+      call ESMF_DistGridGet(distgrid=self%esmfdistgrid, &
+        elementCountPDeI8=elementCountPDeI8, rc=rc)
+      ESMF_ERR_RETURN(rc)
 
-    ! output arrays
-    real(ESMF_KIND_R8), allocatable :: grid_corner_lat(:,:), grid_corner_lon(:,:)
-    real(ESMF_KIND_R8), allocatable :: grid_area(:)
-    integer(ESMF_KIND_I4), allocatable :: grid_imask(:)
-    integer(ESMF_KIND_I4) :: grid_dims(1)
+      write(*, "(A)") "### DistGrid Information"
+      write(*, fmt_hdr) "DE", "ElemCount"
+      do de_i = 1, deCount
+        write(*, fmt_inf) &
+          de_i, &
+          elementCountPDeI8(de_i)
+      end do
+      deallocate(elementCountPDeI8)
+    end if
 
-    ! output variable ids
-    integer :: dim_grid_size, dim_grid_corners, dim_grid_rank
-    integer :: var_grid_center_lat, var_grid_center_lon
-    integer :: var_grid_corner_lat, var_grid_corner_lon
-    integer :: var_grid_area, var_grid_imask, var_grid_dims
+  end subroutine distgrid_print
 
-    ! helpers
-    real(ESMF_KIND_R8) :: sphereRadius
-    real(ESMF_KIND_R8) :: pi
-    character(len=:), allocatable :: on_a_sphere
-    integer :: attlen
-    integer :: iCell, iVertex, lastValidVertex
-    integer :: ndims_landIceMask, dimids_landIceMask(NF90_MAX_VAR_DIMS)
+  !-----------------------------------------------------------------------
+  ! print mesh information
+  subroutine mesh_print(self, writePet, rc)
+    class(mesh_class), intent(in) :: self
+    integer, intent(in) :: writePet
+    integer, intent(out) :: rc
+    ! local variables
+    integer :: pet_i
+    logical :: doWrite
+    type(ESMF_VM) :: vm
+    integer :: localPet
+    integer :: petCount
+    integer :: localOwnNde(1)
+    integer :: localOwnElm(1)
+    integer :: localLndCnt(1)
+    integer :: localOcnCnt(1)
+    integer :: localRevCnt(1)
+    integer, allocatable :: allOwnNde(:)
+    integer, allocatable :: allOwnElm(:)
+    integer, allocatable :: allLndCnt(:)
+    integer, allocatable :: allOcnCnt(:)
+    integer, allocatable :: allRevCnt(:)
+    character(*), parameter :: fmt_hdr = "(A10,1(1X,A10),5(1X,A10))"
+    character(*), parameter :: fmt_inf = "(I10,1(1X,L10),5(1X,I10))"
+    character(*), parameter :: fmt_ttl = "(A10,1(1X,L10),5(1X,I10))"
+    character(len=*), parameter :: method = "mesh_print"
 
-    doLandIceMask = .false.
-    if (present(useLandIceMask)) doLandIceMask = useLandIceMask
+    rc = ESMF_SUCCESS
 
-    if (doLandIceMask) then
-       write(*,'(A)') ' -- Landice Masks are enabled'
+    call ESMF_VMGetCurrent(vm=vm, rc=rc)
+    ESMF_ERR_RETURN(rc)
+    call ESMF_VMGet(vm, localPet=localPet, petCount=petCount, rc=rc)
+    ESMF_ERR_RETURN(rc)
+    doWrite = (localPet == writePet)
+
+    ! get local mesh information
+    call ESMF_MeshGet(self%esmfmesh, &
+      numOwnedNodes=localOwnNde(1), rc=rc)
+    ESMF_ERR_RETURN(rc)
+    localOwnElm(1) = self%nOwnElem
+    if (allocated(self%landMask)) then
+      localLndCnt = count(self%landMask)
     else
-       write(*,'(A)') ' -- Landice Masks are disabled'
+      localLndCnt = 0
     end if
-    write(*,*)
-
-    ! the literal must carry the kind, or this is single-precision pi widened to
-    ! real64 -- it now sets the modulo above, not just a range check
-    pi = acos(-1.0_ESMF_KIND_R8)
-
-    stat = nf90_open(trim(mpasFile), nf90_nowrite, fin)
-    call check_nc(stat, 'nf90_open('//trim(mpasFile)//')')
-
-    stat = nf90_inq_dimid(fin, 'nCells', dimid)
-    call check_nc(stat, 'nf90_inq_dimid(nCells)')
-    stat = nf90_inquire_dimension(fin, dimid, len=nCells)
-    call check_nc(stat, 'nf90_inquire_dimension(nCells)')
-
-    stat = nf90_inq_dimid(fin, 'nVertices', dimid)
-    call check_nc(stat, 'nf90_inq_dimid(nVertices)')
-    stat = nf90_inquire_dimension(fin, dimid, len=nVertices)
-    call check_nc(stat, 'nf90_inquire_dimension(nVertices)')
-
-    stat = nf90_inq_dimid(fin, 'maxEdges', dimid)
-    call check_nc(stat, 'nf90_inq_dimid(maxEdges)')
-    stat = nf90_inquire_dimension(fin, dimid, len=maxVertices)
-    call check_nc(stat, 'nf90_inquire_dimension(maxEdges)')
-
-    allocate(latCell(nCells), lonCell(nCells))
-    allocate(latVertex(nVertices), lonVertex(nVertices))
-    allocate(areaCell(nCells))
-    allocate(verticesOnCell(maxVertices, nCells))
-    allocate(nEdgesOnCell(nCells))
-
-    stat = nf90_inq_varid(fin, 'latCell', varid)
-    call check_nc(stat, 'nf90_inq_varid(latCell)')
-    stat = nf90_get_var(fin, varid, latCell)
-    call check_nc(stat, 'nf90_get_var(latCell)')
-
-    stat = nf90_inq_varid(fin, 'lonCell', varid)
-    call check_nc(stat, 'nf90_inq_varid(lonCell)')
-    stat = nf90_get_var(fin, varid, lonCell)
-    call check_nc(stat, 'nf90_get_var(lonCell)')
-
-    stat = nf90_inq_varid(fin, 'latVertex', varid)
-    call check_nc(stat, 'nf90_inq_varid(latVertex)')
-    stat = nf90_get_var(fin, varid, latVertex)
-    call check_nc(stat, 'nf90_get_var(latVertex)')
-
-    stat = nf90_inq_varid(fin, 'lonVertex', varid)
-    call check_nc(stat, 'nf90_inq_varid(lonVertex)')
-    stat = nf90_get_var(fin, varid, lonVertex)
-    call check_nc(stat, 'nf90_get_var(lonVertex)')
-
-    stat = nf90_inq_varid(fin, 'verticesOnCell', varid)
-    call check_nc(stat, 'nf90_inq_varid(verticesOnCell)')
-    stat = nf90_get_var(fin, varid, verticesOnCell)
-    call check_nc(stat, 'nf90_get_var(verticesOnCell)')
-
-    stat = nf90_inq_varid(fin, 'nEdgesOnCell', varid)
-    call check_nc(stat, 'nf90_inq_varid(nEdgesOnCell)')
-    stat = nf90_get_var(fin, varid, nEdgesOnCell)
-    call check_nc(stat, 'nf90_get_var(nEdgesOnCell)')
-
-    stat = nf90_inq_varid(fin, 'areaCell', varid)
-    call check_nc(stat, 'nf90_inq_varid(areaCell)')
-    stat = nf90_get_var(fin, varid, areaCell)
-    call check_nc(stat, 'nf90_get_var(areaCell)')
-
-    stat = nf90_get_att(fin, nf90_global, 'sphere_radius', sphereRadius)
-    call check_nc(stat, 'nf90_get_att(sphere_radius)')
-
-    stat = nf90_inquire_attribute(fin, nf90_global, 'on_a_sphere', len=attlen)
-    call check_nc(stat, 'nf90_inquire_attribute(on_a_sphere)')
-    allocate(character(len=attlen) :: on_a_sphere)
-    stat = nf90_get_att(fin, nf90_global, 'on_a_sphere', on_a_sphere)
-    call check_nc(stat, 'nf90_get_att(on_a_sphere)')
-
-    ! MPAS is not consistent about longitude convention, and can even mix the two
-    ! within a single file: the SGP regional mesh stores lonCell in [0, 2pi) but
-    ! lonVertex in [-pi, pi]. SCRIP needs one convention, and leaving cell centres
-    ! and their own corners half a turn apart would be worse than either. Fold
-    ! both into [0, 2pi) rather than rejecting the file -- Fortran's modulo()
-    ! takes the sign of its second argument, so negative longitudes come back
-    ! positive.
-    if (any(lonCell < 0.0_ESMF_KIND_R8) .or. any(lonVertex < 0.0_ESMF_KIND_R8)) then
-       write(*,'(A)') ' -- folding negative longitudes into [0, 2pi)'
-    end if
-    lonCell   = modulo(lonCell,   2.0_ESMF_KIND_R8*pi)
-    lonVertex = modulo(lonVertex, 2.0_ESMF_KIND_R8*pi)
-
-    if (sphereRadius <= 0.0) then
-       sphereRadius = SHR_CONST_REARTH
-       write(*,'(A,ES24.16)') ' -- WARNING: sphereRadius<=0 so setting sphereRadius = ', &
-            SHR_CONST_REARTH
-    end if
-
-    if (trim(on_a_sphere) == 'NO') then
-       write(*,'(A)') " -- WARNING: 'on_a_sphere' attribute is 'NO', which means there may be some disagreement regarding area between the planar (source) and spherical (target) mesh"
-       error stop "Error: planar MPAS mesh cannot be converted to SCRIP format"
-    end if
-
-    if (doLandIceMask) then
-       stat = nf90_inq_varid(fin, 'landIceMask', varid)
-       call check_nc(stat, 'nf90_inq_varid(landIceMask)')
-
-       stat = nf90_inquire_variable(fin, varid, ndims=ndims_landIceMask, dimids=dimids_landIceMask)
-       call check_nc(stat, 'nf90_inquire_variable(landIceMask)')
-
-       if (ndims_landIceMask == 1) then
-          allocate(landIceMask1d(nCells))
-          stat = nf90_get_var(fin, varid, landIceMask1d)
-          call check_nc(stat, 'nf90_get_var(landIceMask 1D)')
-       else if (ndims_landIceMask == 2) then
-          allocate(landIceMask2d(1, nCells))
-          stat = nf90_get_var(fin, varid, landIceMask2d, start=(/1,1/), count=(/1,nCells/))
-          call check_nc(stat, 'nf90_get_var(landIceMask 2D first slice)')
-       else
-          error stop 'landIceMask has unsupported rank'
-       end if
-    end if
-
-    ! allocate(grid_corner_lat(nCells, maxVertices))
-    ! allocate(grid_corner_lon(nCells, maxVertices))
-    allocate(grid_area(nCells))
-    allocate(grid_imask(nCells))
-
-    ! grid_corner_lat = 0.0
-    ! grid_corner_lon = 0.0
-    grid_area = areaCell / (sphereRadius*sphereRadius)
-    grid_dims(1) = nCells
-
-    stat = nf90_inq_varid(fin, 'landmask', varid)
-    if (stat == nf90_noerr) then
-       stat = nf90_get_var(fin, varid, grid_imask)
-       call check_nc(stat, 'nf90_get_var(landmask)')
-       write(*,'(A,I0,A,I0,A)') ' -- land-sea mask: ', count(grid_imask == 1), &
-          ' land and ', count(grid_imask == 0), ' ocean cells'
+    if (allocated(self%oceanMask)) then
+      localOcnCnt = count(self%oceanMask)
     else
-       grid_imask = 1
-       write(*,'(A)') ' -- WARNING: no landmask in '//trim(mpasFile)// &
-          '; using default land-sea mask'
+      localOcnCnt = 0
+    end if
+    localRevCnt(1) = max(self%nRevElem, 0)
+
+    if (doWrite) then
+      allocate(allOwnNde(0:petCount-1))
+      allocate(allOwnElm(0:petCount-1))
+      allocate(allLndCnt(0:petCount-1))
+      allocate(allOcnCnt(0:petCount-1))
+      allocate(allRevCnt(0:petCount-1))
+    else
+      allocate(allOwnNde(0))
+      allocate(allOwnElm(0))
+      allocate(allLndCnt(0))
+      allocate(allOcnCnt(0))
+      allocate(allRevCnt(0))
     end if
 
-    allocate(grid_corner_lat(maxVertices, nCells))
-    allocate(grid_corner_lon(maxVertices, nCells))
+    ! gather mesh information from all PETs to the write PET
+    call ESMF_VMGather(vm, sendData=localOwnNde, recvData=allOwnNde, &
+      count=1, rootPet=writePet, rc=rc)
+    ESMF_ERR_RETURN(rc)
+    call ESMF_VMGather(vm, sendData=localOwnElm, recvData=allOwnElm, &
+      count=1, rootPet=writePet, rc=rc)
+    ESMF_ERR_RETURN(rc)
+    call ESMF_VMGather(vm, sendData=localLndCnt, recvData=allLndCnt, &
+      count=1, rootPet=writePet, rc=rc)
+    ESMF_ERR_RETURN(rc)
+    call ESMF_VMGather(vm, sendData=localOcnCnt, recvData=allOcnCnt, &
+      count=1, rootPet=writePet, rc=rc)
+    ESMF_ERR_RETURN(rc)
+    call ESMF_VMGather(vm, sendData=localRevCnt, recvData=allRevCnt, &
+      count=1, rootPet=writePet, rc=rc)
+    ESMF_ERR_RETURN(rc)
 
-    grid_corner_lat = 0.0
-    grid_corner_lon = 0.0
+    if (doWrite) then
+      write(*, "(A)") "### Mesh Information"
+      write(*, fmt_hdr) "PET", "onSphere", "ownedNodes", "ownedElems", &
+        "landCells", "oceanCells", "revElems"
+      do pet_i = 0, petCount-1
+        write(*, fmt_inf) &
+          pet_i, &
+          self%on_a_sphere, &
+          allOwnNde(pet_i), &
+          allOwnElm(pet_i), &
+          allLndCnt(pet_i), &
+          allOcnCnt(pet_i), &
+          allRevCnt(pet_i)
+      end do
+      write(*, fmt_ttl) &
+        "TOTAL", &
+        self%on_a_sphere, &
+        sum(allOwnNde), &
+        sum(allOwnElm), &
+        sum(allLndCnt), &
+        sum(allOcnCnt), &
+        sum(allRevCnt)
+    end if
+  end subroutine mesh_print
 
-    do iCell = 1, nCells
-       lastValidVertex = verticesOnCell(nEdgesOnCell(iCell), iCell)
+  !-----------------------------------------------------------------------
+  ! destroy mesh and associated resources
+  subroutine mesh_destroy(self, rc)
+    class(mesh_class), intent(inout) :: self
+    integer, intent(out) :: rc
+    ! local variables
+    logical :: distGridCheck
+    logical :: meshCheck
 
-       do iVertex = 1, maxVertices
-          if (iVertex <= nEdgesOnCell(iCell)) then
-             grid_corner_lat(iVertex, iCell) = latVertex(verticesOnCell(iVertex, iCell))
-             grid_corner_lon(iVertex, iCell) = lonVertex(verticesOnCell(iVertex, iCell))
-          else
-             grid_corner_lat(iVertex, iCell) = latVertex(lastValidVertex)
-             grid_corner_lon(iVertex, iCell) = lonVertex(lastValidVertex)
-          end if
-       end do
-    end do
+    rc = ESMF_SUCCESS
 
-
-    ! do iCell = 1, nCells
-    !   lastValidVertex = verticesOnCell(nEdgesOnCell(iCell), iCell)
-
-    !   do iVertex = 1, maxVertices
-    !     if (iVertex <= nEdgesOnCell(iCell)) then
-    !       grid_corner_lat(iCell, iVertex) = latVertex(verticesOnCell(iVertex, iCell))
-    !       grid_corner_lon(iCell, iVertex) = lonVertex(verticesOnCell(iVertex, iCell))
-    !     else
-    !       grid_corner_lat(iCell, iVertex) = latVertex(lastValidVertex)
-    !       grid_corner_lon(iCell, iVertex) = lonVertex(lastValidVertex)
-    !     end if
-    !   end do
-    ! end do
-
-    ! grid_imask carries MPAS's landmask values as they are (1=land, 0=ocean).
-    ! Note SCRIP tools that honour grid_imask by default treat 0 as masked, so
-    ! the ocean cells are the ones excluded if such a tool reads this file
-    ! unmodified. When the land-ice mask is also requested a cell stays 1 only
-    ! if it is land and not land ice.
-    if (doLandIceMask) then
-       if (allocated(landIceMask1d)) then
-          grid_imask = grid_imask * (1 - landIceMask1d)
-       else
-          grid_imask = grid_imask * (1 - landIceMask2d(1,:))
-       end if
+    meshCheck = ESMF_MeshIsCreated(self%esmfmesh, rc=rc)
+    ESMF_ERR_RETURN(rc)
+    if (meshCheck) then
+      call ESMF_MeshDestroy(self%esmfmesh, rc=rc)
+      ESMF_ERR_RETURN(rc)
     end if
 
-    ! Serial create: only PET0 reaches here now. Creating with comm=MPI_COMM_WORLD
-    ! is collective and would hang the other PETs, which are sitting on the
-    ! barrier in create_esmf_mesh().
-    stat = nf90_create(trim(scripFile), ior(nf90_clobber, nf90_netcdf4), fout)
-    call check_nc(stat, 'nf90_create('//trim(scripFile)//', NETCDF4)')
+    distGridCheck = ESMF_DistGridIsCreated(self%esmfdistgrid, rc=rc)
+    ESMF_ERR_RETURN(rc)
+    if (distGridCheck) then
+      call ESMF_DistGridDestroy(self%esmfdistgrid, rc=rc)
+      ESMF_ERR_RETURN(rc)
+    end if
 
-    stat = nf90_def_dim(fout, 'grid_size',    nCells,      dim_grid_size)
-    call check_nc(stat, 'nf90_def_dim(grid_size)')
-    stat = nf90_def_dim(fout, 'grid_corners', maxVertices, dim_grid_corners)
-    call check_nc(stat, 'nf90_def_dim(grid_corners)')
-    stat = nf90_def_dim(fout, 'grid_rank',    1,           dim_grid_rank)
-    call check_nc(stat, 'nf90_def_dim(grid_rank)')
+    self%nElem = -1
+    self%nOwnElem = -1
+    self%nNodes = -1
+    self%nRevElem = -1
 
-    stat = nf90_def_var(fout, 'grid_center_lat', nf90_double, (/dim_grid_size/), var_grid_center_lat)
-    call check_nc(stat, 'nf90_def_var(grid_center_lat)')
-    stat = nf90_put_att(fout, var_grid_center_lat, 'units', 'radians')
-    call check_nc(stat, 'nf90_put_att(grid_center_lat:units)')
+    if (allocated(self%elemMask)) deallocate(self%elemMask)
+    if (allocated(self%landMask)) deallocate(self%landMask)
+    if (allocated(self%oceanMask)) deallocate(self%oceanMask)
 
-    stat = nf90_def_var(fout, 'grid_center_lon', nf90_double, (/dim_grid_size/), var_grid_center_lon)
-    call check_nc(stat, 'nf90_def_var(grid_center_lon)')
-    stat = nf90_put_att(fout, var_grid_center_lon, 'units', 'radians')
-    call check_nc(stat, 'nf90_put_att(grid_center_lon:units)')
+  end subroutine mesh_destroy
 
-    stat = nf90_def_var(fout, 'grid_corner_lat', nf90_double, &
-         &(/dim_grid_corners,dim_grid_size /), var_grid_corner_lat)
-    call check_nc(stat, 'nf90_def_var(grid_corner_lat)')
-    stat = nf90_put_att(fout, var_grid_corner_lat, 'units', 'radians')
-    call check_nc(stat, 'nf90_put_att(grid_corner_lat:units)')
+  !-----------------------------------------------------------------------
+  ! Mesh Constructors
+  !-----------------------------------------------------------------------
 
-    stat = nf90_def_var(fout, 'grid_corner_lon', nf90_double, &
-         &(/dim_grid_corners,dim_grid_size/), var_grid_corner_lon)
-    call check_nc(stat, 'nf90_def_var(grid_corner_lon)')
-    stat = nf90_put_att(fout, var_grid_corner_lon, 'units', 'radians')
-    call check_nc(stat, 'nf90_put_att(grid_corner_lon:units)')
+  !-----------------------------------------------------------------------
+  ! Create an ESMF mesh from the MPAS mesh pool
+  type(mesh_class) function mesh_create(domain, rc) result(mesh)
+    type(domain_type), intent(in) :: domain
+    integer, intent(out) :: rc
+    ! local variables
+    type(parallelinfo_class) :: parallelInfo
+    type(struct_class) :: meshStruct
+    type(struct_class) :: sfcStruct
+    integer, allocatable :: nodeIds(:)
+    integer, allocatable :: nodeOwners(:)
+    real(ESMF_KIND_R8), allocatable :: nodeCoords(:)
+    integer, allocatable :: elementIds(:)
+    integer, allocatable :: elementTypes(:)
+    integer, allocatable :: elementConn(:)
+    real(ESMF_KIND_R8), allocatable :: elementCoords(:)
+    real(ESMF_KIND_R8), allocatable :: elementArea(:)
+    type(ESMF_CoordSys_Flag) :: coordSys
+    character(*), parameter :: method = "mesh_create"
 
-    stat = nf90_def_var(fout, 'grid_area', nf90_double, (/dim_grid_size/), var_grid_area)
-    call check_nc(stat, 'nf90_def_var(grid_area)')
-    stat = nf90_put_att(fout, var_grid_area, 'units', 'radian^2')
-    call check_nc(stat, 'nf90_put_att(grid_area:units)')
+    rc = ESMF_SUCCESS
 
-    stat = nf90_def_var(fout, 'grid_imask', nf90_int, (/dim_grid_size/), var_grid_imask)
-    call check_nc(stat, 'nf90_def_var(grid_imask)')
-    stat = nf90_put_att(fout, var_grid_imask, 'units', 'unitless')
-    call check_nc(stat, 'nf90_put_att(grid_imask:units)')
+    parallelInfo = new_parallelinfo(domain, rc=rc)
+    ESMF_ERR_RETURN(rc)
+    meshStruct = new_struct(domain, 'mesh', rc=rc)
+    ESMF_ERR_RETURN(rc)
+    sfcStruct = new_struct(domain, 'sfc_input', rc=rc)
+    ESMF_ERR_RETURN(rc)
 
-    stat = nf90_def_var(fout, 'grid_dims', nf90_int, (/dim_grid_rank/), var_grid_dims)
-    call check_nc(stat, 'nf90_def_var(grid_dims)')
+    call meshStruct%getConfigCopy('on_a_sphere', mesh%on_a_sphere, rc=rc)
+    ESMF_ERR_RETURN(rc)
+    call meshStruct%getDimCopy('nCells', mesh%nElem, rc=rc)
+    ESMF_ERR_RETURN(rc)
+    call meshStruct%getDimCopy('nCellsSolve', mesh%nOwnElem, rc=rc)
+    ESMF_ERR_RETURN(rc)
+    call sfcStruct%getArrayCopy('landmask', mesh%elemMask, nCopy=mesh%nOwnElem, rc=rc)
+    ESMF_ERR_RETURN(rc)
+    mesh%landMask = mesh_surfaceMask(mesh%elemMask, LAND)
+    mesh%oceanMask = mesh_surfaceMask(mesh%elemMask, OCEAN)
+    mesh%esmfdistgrid = mesh_distGridCreate(meshStruct, mesh%nOwnElem, rc=rc)
+    ESMF_ERR_RETURN(rc)
 
-    stat = nf90_enddef(fout)
-    call check_nc(stat, 'nf90_enddef')
+    if (mesh%on_a_sphere) then
+      call mesh_element_info_sphere(meshStruct=meshStruct, &
+        parallelInfo=parallelInfo, &
+        nNodes=mesh%nNodes, nodeIds=nodeIds, &
+        nodeCoords=nodeCoords, nodeOwners=nodeOwners, &
+        elementIds=elementIds, elementTypes=elementTypes, &
+        elementConn=elementConn, elementCoords=elementCoords, &
+        elementArea=elementArea, coordSys=coordSys, &
+        nRevElem=mesh%nRevElem, rc=rc)
+      ESMF_ERR_RETURN(rc)
+    else
+      call ESMF_LogSetError( &
+        ESMF_RC_NOT_IMPL, &
+        msg="Mesh not on a sphere has not been implemented", &
+        line=__LINE__, file=__FILE__, method=method, &
+        rcToReturn=rc &
+      )
+      return
+    end if
 
-    stat = nf90_put_var(fout, var_grid_center_lat, latCell)
-    call check_nc(stat, 'nf90_put_var(grid_center_lat)')
-    stat = nf90_put_var(fout, var_grid_center_lon, lonCell)
-    call check_nc(stat, 'nf90_put_var(grid_center_lon)')
-    stat = nf90_put_var(fout, var_grid_corner_lat, grid_corner_lat)
-    call check_nc(stat, 'nf90_put_var(grid_corner_lat)')
-    stat = nf90_put_var(fout, var_grid_corner_lon, grid_corner_lon)
-    call check_nc(stat, 'nf90_put_var(grid_corner_lon)')
-    stat = nf90_put_var(fout, var_grid_area, grid_area)
-    call check_nc(stat, 'nf90_put_var(grid_area)')
-    stat = nf90_put_var(fout, var_grid_imask, grid_imask)
-    call check_nc(stat, 'nf90_put_var(grid_imask)')
-    stat = nf90_put_var(fout, var_grid_dims, grid_dims)
-    call check_nc(stat, 'nf90_put_var(grid_dims)')
+    mesh%esmfmesh = ESMF_MeshCreate(parametricDim=2, spatialDim=2, &
+      nodeIds=nodeIds, nodeCoords=nodeCoords, nodeOwners=nodeOwners, &
+      elementIds=elementIds, elementTypes=elementTypes, &
+      elementConn=elementConn, elementMask=mesh%elemMask, &
+      elementArea=elementArea, elementCoords=elementCoords, &
+      elementDistgrid=mesh%esmfdistgrid, coordSys=coordSys, rc=rc)
+    ESMF_ERR_RETURN(rc)
 
-    stat = nf90_close(fin)
-    call check_nc(stat, 'nf90_close(input)')
-    stat = nf90_close(fout)
-    call check_nc(stat, 'nf90_close(output)')
-
-  end subroutine mpas_to_scrip_mesh
+  end function mesh_create
 
 end module mpas_nuopc_geom
